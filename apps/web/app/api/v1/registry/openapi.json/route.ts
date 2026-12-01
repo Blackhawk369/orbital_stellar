@@ -1,94 +1,59 @@
-export const dynamic = "force-dynamic";
-export const runtime = "nodejs";
+import { NextResponse } from "next/server";
 
-const META_PROPERTIES = {
-  servedFrom: {
-    type: "string",
-    enum: ["cache", "live"],
-    description: "Whether this response came from the read-through cache or a live upstream call.",
-  },
-  stale: {
-    type: "boolean",
-    description:
-      "True if this is a cached value past its TTL, served during its stale-while-revalidate window while a background refresh runs. Never silently omitted.",
-  },
-  asOfLedger: {
-    type: ["integer", "null"],
-    description: "Chain height this response reflects. Null only if the RPC was unreachable and nothing has ever been cached.",
-  },
-} as const;
-
+/**
+ * GET /api/v1/registry/openapi.json - OpenAPI 3.0 description of the hosted
+ * registry read API (issue #915). Hand-written rather than generated: the
+ * four routes it documents are small and stable enough that a generator
+ * would add a build step for no real accuracy gain here.
+ */
 const OPENAPI_DOCUMENT = {
   openapi: "3.0.3",
   info: {
-    title: "Orbital hosted registry read API",
+    title: "Orbital Hosted Registry API",
     version: "1.0.0",
     description:
-      "Read-only API for schemas, taxonomy, and labels from Orbital's on-chain ABI registry (issue #915 / \"12.1\"). " +
-      "Versioned from day one at /v1 - the client in issue 12.2 pins to this path. " +
-      "Entity labels (issue 11.2 / #910) are not implemented yet; that endpoint always returns an honestly empty list.",
+      "Read-only access to Orbital's ABI registry: resolved contract specs, the open event taxonomy, and entity labels.",
   },
   servers: [{ url: "/api/v1/registry" }],
   paths: {
     "/spec/{contractId}": {
       get: {
-        summary: "Resolve a contract's published ABI spec",
+        summary: "Resolve a contract's spec",
         parameters: [
           {
             name: "contractId",
             in: "path",
             required: true,
-            schema: { type: "string" },
-            description: "A Soroban contract address (C...).",
-          },
-          {
-            name: "version",
-            in: "query",
-            required: false,
-            schema: { type: "string" },
-            description: "An exact published version. Omit to resolve the latest.",
+            schema: { type: "string", pattern: "^C[A-Z2-7]{55}$" },
           },
         ],
         responses: {
           "200": {
-            description: "Spec resolved.",
+            description: "The resolved spec",
             content: {
               "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    contractId: { type: "string" },
-                    version: { type: "string" },
-                    specHash: { type: "string", description: "sha256 hex digest of the canonicalized spec." },
-                    spec: { type: "object", description: "The canonical ContractSpec." },
-                    ...META_PROPERTIES,
-                  },
-                },
+                schema: { $ref: "#/components/schemas/SpecEnvelope" },
               },
             },
           },
-          "400": { description: "Invalid contract ID." },
-          "404": { description: "No spec published for this contract (or this version)." },
-          "503": { description: "Registry not configured (not yet deployed/seeded - see issue 8.3)." },
+          "400": { description: "Malformed contractId" },
+          "404": { description: "No resolved spec for this contract" },
+          "501": { description: "?version= is not yet supported" },
         },
       },
     },
     "/taxonomy": {
       get: {
-        summary: "Fetch the bundled semantic taxonomy record",
+        summary: "The open event taxonomy",
+        parameters: [
+          { name: "category", in: "query", required: false, schema: { type: "string" } },
+        ],
         responses: {
           "200": {
-            description: "Taxonomy record.",
+            description: "Taxonomy records",
             content: {
               "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    taxonomy: { type: "object", description: "TaxonomyRecord - see @orbital-stellar/abi-registry." },
-                    taxonomyHash: { type: "string", description: "sha256 hex digest of the JSON-serialized record." },
-                    ...META_PROPERTIES,
-                  },
-                },
+                schema: { $ref: "#/components/schemas/TaxonomyEnvelope" },
               },
             },
           },
@@ -97,21 +62,18 @@ const OPENAPI_DOCUMENT = {
     },
     "/labels": {
       get: {
-        summary: "Fetch entity labels (not yet implemented - issue 11.2 / #910)",
+        summary: "The open entity-label dataset",
+        parameters: [
+          { name: "network", in: "query", required: false, schema: { type: "string" } },
+          { name: "tag", in: "query", required: false, schema: { type: "string" } },
+          { name: "category", in: "query", required: false, schema: { type: "string" } },
+        ],
         responses: {
           "200": {
-            description: "Always an empty list today - see notImplemented.",
+            description: "Label records",
             content: {
               "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    labels: { type: "array", items: {}, maxItems: 0 },
-                    notImplemented: { type: "boolean", enum: [true] },
-                    message: { type: "string" },
-                    ...META_PROPERTIES,
-                  },
-                },
+                schema: { $ref: "#/components/schemas/LabelEnvelope" },
               },
             },
           },
@@ -120,27 +82,70 @@ const OPENAPI_DOCUMENT = {
     },
     "/health": {
       get: {
-        summary: "Registry API health and last-sync ledger",
+        summary: "Service health",
         responses: {
           "200": {
-            description: "Healthy, or not-yet-configured (an expected pre-launch state).",
+            description: "Healthy",
             content: {
               "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    configured: { type: "boolean" },
-                    rpcReachable: { type: "boolean" },
-                    lastSyncLedger: { type: ["integer", "null"] },
-                    registryContractId: { type: ["string", "null"] },
-                    publisher: { type: ["string", "null"] },
-                    checkedAt: { type: "string", format: "date-time" },
-                  },
+                schema: { $ref: "#/components/schemas/Health" },
+              },
+            },
+          },
+          "503": { description: "Degraded - Soroban RPC unreachable" },
+        },
+      },
+    },
+  },
+  components: {
+    schemas: {
+      Envelope: {
+        type: "object",
+        required: ["data", "servedFrom", "asOfLedger", "stale"],
+        properties: {
+          servedFrom: { type: "string" },
+          asOfLedger: { type: "integer", nullable: true },
+          stale: { type: "boolean" },
+        },
+      },
+      SpecEnvelope: {
+        allOf: [
+          { $ref: "#/components/schemas/Envelope" },
+          {
+            type: "object",
+            properties: {
+              data: {
+                type: "object",
+                required: ["spec", "specHash"],
+                properties: {
+                  spec: { type: "object", description: "ContractSpec" },
+                  specHash: { type: "string", description: "sha256, hex" },
                 },
               },
             },
           },
-          "503": { description: "Configured but the RPC is currently unreachable." },
+        ],
+      },
+      TaxonomyEnvelope: {
+        allOf: [
+          { $ref: "#/components/schemas/Envelope" },
+          { type: "object", properties: { data: { type: "array", items: { type: "object" } } } },
+        ],
+      },
+      LabelEnvelope: {
+        allOf: [
+          { $ref: "#/components/schemas/Envelope" },
+          { type: "object", properties: { data: { type: "array", items: { type: "object" } } } },
+        ],
+      },
+      Health: {
+        type: "object",
+        required: ["status", "lastSyncLedger", "timestamp"],
+        properties: {
+          status: { type: "string", enum: ["ok", "degraded"] },
+          lastSyncLedger: { type: "integer", nullable: true },
+          stale: { type: "boolean" },
+          timestamp: { type: "string", format: "date-time" },
         },
       },
     },
@@ -148,5 +153,5 @@ const OPENAPI_DOCUMENT = {
 } as const;
 
 export async function GET() {
-  return Response.json(OPENAPI_DOCUMENT);
+  return NextResponse.json(OPENAPI_DOCUMENT);
 }

@@ -1,22 +1,37 @@
-import { getLabelsForApi } from "@/lib/registry";
-
-export const dynamic = "force-dynamic";
-export const runtime = "nodejs";
+import { NextRequest, NextResponse } from "next/server";
+import { getCachedLabels, getCachedLedgerSequence } from "@/lib/hostedRegistryApi";
+import type { HostedApiEnvelope } from "@/lib/hostedRegistryApi";
+import type { LabelRecord } from "@/lib/registryData";
 
 /**
- * Entity labels (issue 11.2 / #910) aren't implemented - see
- * `getLabelsForApi`'s doc comment. This always returns an honestly empty
- * list rather than fabricated data.
+ * GET /api/v1/registry/labels - the open entity-label dataset (issue #915),
+ * optionally filtered by `network`, `tag` (single-tag membership against
+ * the record's `tags` array), and `category`. See taxonomy/route.ts for why
+ * `servedFrom` is "static" while `asOfLedger` is still populated.
  */
-export async function GET() {
-  const result = await getLabelsForApi();
+export async function GET(request: NextRequest) {
+  const network = request.nextUrl.searchParams.get("network");
+  const tag = request.nextUrl.searchParams.get("tag");
+  const category = request.nextUrl.searchParams.get("category");
 
-  return Response.json({
-    labels: result.labels,
-    notImplemented: result.notImplemented,
-    message: result.message,
-    servedFrom: result.meta.servedFrom,
-    stale: result.meta.stale,
-    asOfLedger: result.meta.asOfLedger,
-  });
+  const [{ value: records, stale }, asOfLedger] = await Promise.all([
+    getCachedLabels(),
+    getCachedLedgerSequence().then(
+      ({ value }) => value,
+      () => null,
+    ),
+  ]);
+
+  let filtered = records;
+  if (network) filtered = filtered.filter((r) => r.network === network);
+  if (tag) filtered = filtered.filter((r) => r.tags.includes(tag));
+  if (category) filtered = filtered.filter((r) => r.category === category);
+
+  const body: HostedApiEnvelope<LabelRecord[]> = {
+    data: filtered,
+    servedFrom: "static",
+    asOfLedger,
+    stale,
+  };
+  return NextResponse.json(body);
 }
